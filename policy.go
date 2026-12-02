@@ -56,6 +56,15 @@ type policyPair struct {
 	cost int64
 }
 
+type addResult uint8
+
+const (
+	addRejected addResult = iota
+	addAccepted
+	addTooLarge
+	addNoSpace
+)
+
 func (p *defaultPolicy[V]) processItems() {
 	for {
 		select {
@@ -93,18 +102,38 @@ func (p *defaultPolicy[V]) Push(keys []uint64) bool {
 // the policy. It returns the list of victims that have been evicted and a boolean
 // indicating whether the incoming item should be accepted.
 func (p *defaultPolicy[V]) Add(key uint64, cost int64) ([]*Item[V], bool) {
+	victims, result := p.add(key, 0, cost, false)
+	return victims, result == addAccepted
+}
+
+// add decides whether an item should be accepted. The conflict is used to
+// ensure that pinning is scoped to the exact key represented by the hash pair.
+func (p *defaultPolicy[V]) add(key, conflict uint64, cost int64, pinned bool) ([]*Item[V], addResult) {
 	p.Lock()
 	defer p.Unlock()
 
 	// Cannot add an item bigger than entire cache.
 	if cost > p.evict.getMaxCost() {
-		return nil, false
+		if pinned {
+			return nil, addNoSpace
+		}
+		return nil, addTooLarge
 	}
 
 	// No need to go any further if the item is already in the cache.
+	if p.evict.conflictMismatch(key, conflict) {
+		return nil, addRejected
+	}
 	if has := p.evict.updateIfHas(key, cost); has {
+		p.evict.setPinned(key, conflict, pinned)
 		// An update does not count as an addition, so return false.
-		return nil, false
+		return nil, addRejected
+	}
+
+	// Pinned items are not eviction candidates, so their cost is a hard floor
+	// on the room available to any incoming item.
+	if p.evict.getMaxCost()-(p.evict.pinnedCost+cost) < 0 {
+		return nil, addNoSpace
 	}
 
 	// If the execution reaches this point, the key doesn't exist in the cache.
@@ -113,9 +142,9 @@ func (p *defaultPolicy[V]) Add(key uint64, cost int64) ([]*Item[V], bool) {
 	if room >= 0 {
 		// There's enough room in the cache to store the new item without
 		// overflowing. Do that now and stop here.
-		p.evict.add(key, cost)
+		p.evict.addWithConflict(key, conflict, cost, pinned)
 		p.metrics.add(costAdd, key, uint64(cost))
-		return nil, true
+		return nil, addAccepted
 	}
 
 	// incHits is the hit count for the incoming item.
@@ -133,6 +162,11 @@ func (p *defaultPolicy[V]) Add(key uint64, cost int64) ([]*Item[V], bool) {
 	for ; room < 0; room = p.evict.roomLeft(cost) {
 		// Fill up empty slots in sample.
 		sample = p.evict.fillSample(sample)
+		if len(sample) == 0 {
+			// Pinned items occupy all remaining space. Do not report this as
+			// an admission rejection.
+			return victims, addNoSpace
+		}
 
 		// Find minimally used item in sample.
 		minKey, minHits, minId, minCost := uint64(0), int64(math.MaxInt64), 0, int64(0)
@@ -146,7 +180,7 @@ func (p *defaultPolicy[V]) Add(key uint64, cost int64) ([]*Item[V], bool) {
 		// If the incoming item isn't worth keeping in the policy, reject.
 		if incHits < minHits {
 			p.metrics.add(rejectSets, key, 1)
-			return victims, false
+			return victims, addRejected
 		}
 
 		// Delete the victim from metadata.
@@ -163,9 +197,9 @@ func (p *defaultPolicy[V]) Add(key uint64, cost int64) ([]*Item[V], bool) {
 		})
 	}
 
-	p.evict.add(key, cost)
+	p.evict.addWithConflict(key, conflict, cost, pinned)
 	p.metrics.add(costAdd, key, uint64(cost))
-	return victims, true
+	return victims, addAccepted
 }
 
 func (p *defaultPolicy[V]) Has(key uint64) bool {
@@ -181,6 +215,13 @@ func (p *defaultPolicy[V]) Del(key uint64) {
 	p.Unlock()
 }
 
+// DelWithConflict deletes the item only if it matches the given conflict.
+func (p *defaultPolicy[V]) DelWithConflict(key, conflict uint64) {
+	p.Lock()
+	p.evict.delWithConflict(key, conflict)
+	p.Unlock()
+}
+
 func (p *defaultPolicy[V]) Cap() int64 {
 	p.Lock()
 	capacity := p.evict.getMaxCost() - p.evict.used
@@ -191,6 +232,23 @@ func (p *defaultPolicy[V]) Cap() int64 {
 func (p *defaultPolicy[V]) Update(key uint64, cost int64) {
 	p.Lock()
 	p.evict.updateIfHas(key, cost)
+	p.Unlock()
+}
+
+// UpdateWithConflict updates an item and synchronizes its pin state.
+func (p *defaultPolicy[V]) UpdateWithConflict(key, conflict uint64, cost int64, pinned bool) {
+	p.Lock()
+	if !p.evict.conflictMismatch(key, conflict) {
+		p.evict.updateIfHas(key, cost)
+		p.evict.setPinned(key, conflict, pinned)
+	}
+	p.Unlock()
+}
+
+// SetPinned synchronizes the pin state of an existing item.
+func (p *defaultPolicy[V]) SetPinned(key, conflict uint64, pinned bool) {
+	p.Lock()
+	p.evict.setPinned(key, conflict, pinned)
 	p.Unlock()
 }
 
@@ -251,12 +309,20 @@ type sampledLFU struct {
 	used     int64
 	metrics  *Metrics
 	keyCosts map[uint64]int64
+	// keyConflicts tracks the conflict hash of each resident item so that a
+	// different key with the same 64-bit hash cannot inherit its pin or cost.
+	keyConflicts map[uint64]uint64
+	// pinned maps a key hash to the conflict of the resident pinned item.
+	pinned     map[uint64]uint64
+	pinnedCost int64
 }
 
 func newSampledLFU(maxCost int64) *sampledLFU {
 	return &sampledLFU{
-		keyCosts: make(map[uint64]int64),
-		maxCost:  maxCost,
+		keyCosts:     make(map[uint64]int64),
+		keyConflicts: make(map[uint64]uint64),
+		pinned:       make(map[uint64]uint64),
+		maxCost:      maxCost,
 	}
 }
 
@@ -277,6 +343,9 @@ func (p *sampledLFU) fillSample(in []*policyPair) []*policyPair {
 		return in
 	}
 	for key, cost := range p.keyCosts {
+		if _, ok := p.pinned[key]; ok {
+			continue
+		}
 		in = append(in, &policyPair{key, cost})
 		if len(in) >= lfuSample {
 			return in
@@ -286,19 +355,40 @@ func (p *sampledLFU) fillSample(in []*policyPair) []*policyPair {
 }
 
 func (p *sampledLFU) del(key uint64) {
+	p.delWithConflict(key, 0)
+}
+
+func (p *sampledLFU) delWithConflict(key, conflict uint64) {
 	cost, ok := p.keyCosts[key]
 	if !ok {
 		return
 	}
+	if existing := p.keyConflicts[key]; conflict != 0 && existing != 0 && conflict != existing {
+		return
+	}
+	if pinnedConflict, ok := p.pinned[key]; ok && (conflict == 0 || pinnedConflict == 0 || pinnedConflict == conflict) {
+		p.pinnedCost -= cost
+		delete(p.pinned, key)
+	}
 	p.used -= cost
 	delete(p.keyCosts, key)
+	delete(p.keyConflicts, key)
 	p.metrics.add(costEvict, key, uint64(cost))
 	p.metrics.add(keyEvict, key, 1)
 }
 
 func (p *sampledLFU) add(key uint64, cost int64) {
+	p.addWithConflict(key, 0, cost, false)
+}
+
+func (p *sampledLFU) addWithConflict(key, conflict uint64, cost int64, pinned bool) {
 	p.keyCosts[key] = cost
+	p.keyConflicts[key] = conflict
 	p.used += cost
+	if pinned {
+		p.pinned[key] = conflict
+		p.pinnedCost += cost
+	}
 }
 
 func (p *sampledLFU) updateIfHas(key uint64, cost int64) bool {
@@ -314,15 +404,59 @@ func (p *sampledLFU) updateIfHas(key uint64, cost int64) bool {
 			p.metrics.add(costAdd, key, uint64(diff))
 		}
 		p.used += cost - prev
+		if _, ok := p.pinned[key]; ok {
+			p.pinnedCost += cost - prev
+		}
 		p.keyCosts[key] = cost
 		return true
 	}
 	return false
 }
 
+func (p *sampledLFU) conflictMismatch(key, conflict uint64) bool {
+	if conflict == 0 {
+		return false
+	}
+	existing, ok := p.keyConflicts[key]
+	return ok && existing != 0 && existing != conflict
+}
+
+func (p *sampledLFU) isPinned(key, conflict uint64) bool {
+	pinnedConflict, ok := p.pinned[key]
+	return ok && (conflict == 0 || pinnedConflict == 0 || pinnedConflict == conflict)
+}
+
+func (p *sampledLFU) setPinned(key, conflict uint64, pinned bool) {
+	cost, ok := p.keyCosts[key]
+	if !ok || p.conflictMismatch(key, conflict) {
+		return
+	}
+
+	existing, isPinned := p.pinned[key]
+	if pinned {
+		if isPinned && (conflict == 0 || existing == 0 || existing == conflict) {
+			return
+		}
+		if isPinned {
+			p.pinnedCost -= cost
+		}
+		p.pinned[key] = p.keyConflicts[key]
+		p.pinnedCost += cost
+		return
+	}
+
+	if isPinned && (conflict == 0 || existing == 0 || existing == conflict) {
+		p.pinnedCost -= cost
+		delete(p.pinned, key)
+	}
+}
+
 func (p *sampledLFU) clear() {
 	p.used = 0
 	p.keyCosts = make(map[uint64]int64)
+	p.keyConflicts = make(map[uint64]uint64)
+	p.pinned = make(map[uint64]uint64)
+	p.pinnedCost = 0
 }
 
 // tinyLFU is an admission helper that keeps track of access frequency using

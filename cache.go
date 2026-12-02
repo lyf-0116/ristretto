@@ -35,6 +35,11 @@ func zeroValue[T any]() T {
 // Key is the generic type to represent the keys type in key-value pair of the cache.
 type Key = z.Key
 
+type pinKey struct {
+	key      uint64
+	conflict uint64
+}
+
 // Cache is a thread-safe implementation of a hashmap with a TinyLFU admission
 // policy and a Sampled LFU eviction policy. You can use the same Cache instance
 // from as many goroutines as you want.
@@ -74,6 +79,10 @@ type Cache[K Key, V any] struct {
 	// Metrics contains a running log of important statistics like hits, misses,
 	// and dropped items.
 	Metrics *Metrics
+	// pins stores the requested pin state by the full key hash pair. Keeping
+	// the conflict hash prevents colliding keys from sharing a resident slot.
+	pinsMu sync.RWMutex
+	pins   map[pinKey]struct{}
 }
 
 // Config is passed to NewCache for creating new Cache instances.
@@ -188,6 +197,8 @@ const (
 	itemNew itemFlag = iota
 	itemDelete
 	itemUpdate
+	itemPin
+	itemUnpin
 )
 
 // Item is a full representation of what's stored in the cache for each key-value pair.
@@ -225,6 +236,7 @@ func NewCache[K Key, V any](config *Config[K, V]) (*Cache[K, V], error) {
 		cachePolicy:        policy,
 		getBuf:             newRingBuffer(policy, config.BufferItems),
 		setBuf:             make(chan *Item[V], setBufSize),
+		pins:               make(map[pinKey]struct{}),
 		keyToHash:          config.KeyToHash,
 		stop:               make(chan struct{}),
 		done:               make(chan struct{}),
@@ -239,6 +251,7 @@ func NewCache[K Key, V any](config *Config[K, V]) (*Cache[K, V], error) {
 		}
 	}
 	cache.onEvict = func(item *Item[V]) {
+		cache.removePin(item.Key, item.Conflict)
 		if config.OnEvict != nil {
 			config.OnEvict(item)
 		}
@@ -351,7 +364,14 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, cost int64, ttl time.Duration) 
 		c.onExit(prev)
 		i.flag = itemUpdate
 	}
+	pinned := c.isPinned(keyHash, conflictHash)
 	// Attempt to send item to cachePolicy.
+	if pinned {
+		// A pinned item must not be dropped by a full Set buffer. Blocking here
+		// also preserves the ordering between Pin and Set.
+		c.setBuf <- i
+		return true
+	}
 	select {
 	case c.setBuf <- i:
 		return true
@@ -367,12 +387,86 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, cost int64, ttl time.Duration) 
 	}
 }
 
+// Pin marks the key as resident. Pinned items are not eviction candidates and
+// their cost is reserved when admitting new items. Pin may be called before Set;
+// the pin is associated with the full key hash pair, so another key with the
+// same 64-bit hash does not inherit it.
+//
+// Pin returns false only if the cache is nil or closed.
+func (c *Cache[K, V]) Pin(key K) bool {
+	if c == nil || c.isClosed.Load() {
+		return false
+	}
+	keyHash, conflictHash := c.keyToHash(key)
+	c.addPin(keyHash, conflictHash)
+	// Process the pin through the same queue as Set so its order relative to
+	// concurrent Set/Del operations is preserved.
+	c.setBuf <- &Item[V]{
+		flag:     itemPin,
+		Key:      keyHash,
+		Conflict: conflictHash,
+	}
+	return true
+}
+
+// Unpin removes a key's resident status. The key becomes eligible for eviction
+// again. Unpin returns false only if the cache is nil or closed.
+func (c *Cache[K, V]) Unpin(key K) bool {
+	if c == nil || c.isClosed.Load() {
+		return false
+	}
+	keyHash, conflictHash := c.keyToHash(key)
+	c.removePin(keyHash, conflictHash)
+	// Synchronize the policy through the Set queue for the same ordering reasons
+	// as Pin.
+	c.setBuf <- &Item[V]{
+		flag:     itemUnpin,
+		Key:      keyHash,
+		Conflict: conflictHash,
+	}
+	return true
+}
+
+func (c *Cache[K, V]) isPinned(key, conflict uint64) bool {
+	c.pinsMu.RLock()
+	_, ok := c.pins[pinKey{key: key, conflict: conflict}]
+	c.pinsMu.RUnlock()
+	return ok
+}
+
+func (c *Cache[K, V]) addPin(key, conflict uint64) {
+	c.pinsMu.Lock()
+	c.pins[pinKey{key: key, conflict: conflict}] = struct{}{}
+	c.pinsMu.Unlock()
+}
+
+func (c *Cache[K, V]) removePin(key, conflict uint64) {
+	c.pinsMu.Lock()
+	if conflict == 0 {
+		for k := range c.pins {
+			if k.key == key {
+				delete(c.pins, k)
+			}
+		}
+	} else {
+		delete(c.pins, pinKey{key: key, conflict: conflict})
+	}
+	c.pinsMu.Unlock()
+}
+
+func (c *Cache[K, V]) clearPins() {
+	c.pinsMu.Lock()
+	c.pins = make(map[pinKey]struct{})
+	c.pinsMu.Unlock()
+}
+
 // Del deletes the key-value item from the cache if it exists.
 func (c *Cache[K, V]) Del(key K) {
 	if c == nil || c.isClosed.Load() {
 		return
 	}
 	keyHash, conflictHash := c.keyToHash(key)
+	c.removePin(keyHash, conflictHash)
 	// Delete immediately.
 	_, prev := c.storedItems.Del(keyHash, conflictHash)
 	c.onExit(prev)
@@ -462,7 +556,7 @@ loop:
 				close(i.wait)
 				continue
 			}
-			if i.flag != itemUpdate {
+			if i.flag == itemNew || i.flag == itemDelete {
 				// In itemUpdate, the value is already set in the storedItems.  So, no need to call
 				// onEvict here.
 				c.onEvict(i)
@@ -473,6 +567,7 @@ loop:
 	}
 
 	// Clear value hashmap and cachePolicy data.
+	c.clearPins()
 	c.cachePolicy.Clear()
 	c.storedItems.Clear(c.onEvict)
 	// Only reset metrics if they're enabled.
@@ -544,23 +639,28 @@ func (c *Cache[K, V]) processItems() {
 				continue
 			}
 			// Calculate item cost value if new or update.
-			if i.Cost == 0 && c.cost != nil && i.flag != itemDelete {
+			if i.Cost == 0 && c.cost != nil && (i.flag == itemNew || i.flag == itemUpdate) {
 				i.Cost = c.cost(i.Value)
 			}
-			if !c.ignoreInternalCost {
+			if !c.ignoreInternalCost && (i.flag == itemNew || i.flag == itemUpdate) {
 				// Add the cost of internally storing the object.
 				i.Cost += itemSize
 			}
 
 			switch i.flag {
 			case itemNew:
-				victims, added := c.cachePolicy.Add(i.Key, i.Cost)
-				if added {
+				pinned := c.isPinned(i.Key, i.Conflict)
+				victims, result := c.cachePolicy.add(i.Key, i.Conflict, i.Cost, pinned)
+				if result == addAccepted {
 					c.storedItems.Set(i)
 					c.Metrics.add(keyAdd, i.Key, 1)
 					trackAdmission(i.Key)
-				} else {
+				} else if result == addRejected || result == addTooLarge {
 					c.onReject(i)
+				} else {
+					// A pinned-capacity failure is not an admission rejection.
+					// Release the value without reporting it as rejected.
+					c.onExit(i.Value)
 				}
 				for _, victim := range victims {
 					victim.Conflict, victim.Value = c.storedItems.Del(victim.Key, 0)
@@ -568,12 +668,15 @@ func (c *Cache[K, V]) processItems() {
 				}
 
 			case itemUpdate:
-				c.cachePolicy.Update(i.Key, i.Cost)
+				c.cachePolicy.UpdateWithConflict(i.Key, i.Conflict, i.Cost, c.isPinned(i.Key, i.Conflict))
 
 			case itemDelete:
-				c.cachePolicy.Del(i.Key) // Deals with metrics updates.
+				c.cachePolicy.DelWithConflict(i.Key, i.Conflict) // Deals with metrics updates.
 				_, val := c.storedItems.Del(i.Key, i.Conflict)
 				c.onExit(val)
+
+			case itemPin, itemUnpin:
+				c.cachePolicy.SetPinned(i.Key, i.Conflict, c.isPinned(i.Key, i.Conflict))
 			}
 		case <-c.cleanupTicker.C:
 			c.storedItems.Cleanup(c.cachePolicy, onEvict)

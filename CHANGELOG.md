@@ -7,6 +7,12 @@ adhere to [Semantic Versioning](http://semver.org/spec/v2.0.0.html) starting v1.
 
 ## [Unreleased]
 
+### Added
+
+- Add `Cache.Pin` and `Cache.Unpin` for keeping selected keys resident. Pinned items are excluded
+  from eviction, use the full `(hash, conflict)` key identity, and are cleared by `Del`, TTL expiry,
+  and `Clear`.
+
 ## [v2.4.2] - 2026-07-07
 
 ### Fixed
