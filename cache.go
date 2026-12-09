@@ -46,6 +46,8 @@ type Cache[K Key, V any] struct {
 	// getBuf is a custom ring buffer implementation that gets pushed to when
 	// keys are read.
 	getBuf *ringBuffer
+	// batchBuf is the separate, lossy sampling lane used by GetMulti.
+	batchBuf *ringBuffer
 	// setBuf is a buffer allowing us to batch/drop Sets during times of high
 	// contention.
 	setBuf chan *Item[V]
@@ -74,6 +76,23 @@ type Cache[K Key, V any] struct {
 	// Metrics contains a running log of important statistics like hits, misses,
 	// and dropped items.
 	Metrics *Metrics
+	// batchScratchPool reuses the hash/conflict scratch space for GetMulti.
+	batchScratchPool sync.Pool
+}
+
+type batchScratch struct {
+	hashes    []uint64
+	conflicts []uint64
+}
+
+const maxPooledBatchKeys = 1024
+
+type batchConsumer[V any] struct {
+	policy *defaultPolicy[V]
+}
+
+func (b batchConsumer[V]) Push(keys []uint64) bool {
+	return b.policy.PushBatch(keys)
 }
 
 // Config is passed to NewCache for creating new Cache instances.
@@ -224,6 +243,7 @@ func NewCache[K Key, V any](config *Config[K, V]) (*Cache[K, V], error) {
 		storedItems:        newStore[V](),
 		cachePolicy:        policy,
 		getBuf:             newRingBuffer(policy, config.BufferItems),
+		batchBuf:           newRingBuffer(batchConsumer[V]{policy: policy}, config.BufferItems),
 		setBuf:             make(chan *Item[V], setBufSize),
 		keyToHash:          config.KeyToHash,
 		stop:               make(chan struct{}),
@@ -231,6 +251,9 @@ func NewCache[K Key, V any](config *Config[K, V]) (*Cache[K, V], error) {
 		cost:               config.Cost,
 		ignoreInternalCost: config.IgnoreInternalCost,
 		cleanupTicker:      time.NewTicker(time.Duration(config.TtlTickerDurationInSec) * time.Second / 2),
+	}
+	cache.batchScratchPool.New = func() any {
+		return &batchScratch{}
 	}
 	cache.storedItems.SetShouldUpdateFn(config.ShouldUpdate)
 	cache.onExit = func(val V) {
@@ -292,6 +315,127 @@ func (c *Cache[K, V]) Get(key K) (V, bool) {
 		c.Metrics.add(miss, keyHash, 1)
 	}
 	return value, ok
+}
+
+// GetMulti reads multiple keys in one call. The returned values and found
+// slices are aligned with keys, so values[i] and found[i] describe keys[i].
+// A missing key, including a key whose TTL has expired, has its zero value and
+// found[i] == false.
+//
+// Duplicate keys are read independently: each occurrence contributes one hit
+// or miss to the metrics, matching repeated calls to Get. Expired entries are
+// reported as misses but are left in the store, exactly as Get does, so a batch
+// read never upgrades its shard read lock to delete them.
+func (c *Cache[K, V]) GetMulti(keys []K) ([]V, []bool) {
+	values, found, _ := c.getMulti(keys, false)
+	return values, found
+}
+
+// GetMultiMisses is like GetMulti, but also returns the keys that were not
+// found. Misses preserve the order and duplicates of the input keys.
+func (c *Cache[K, V]) GetMultiMisses(keys []K) ([]V, []K) {
+	values, _, misses := c.getMulti(keys, true)
+	return values, misses
+}
+
+// GetBatch is an alias for GetMulti.
+func (c *Cache[K, V]) GetBatch(keys []K) ([]V, []bool) {
+	return c.GetMulti(keys)
+}
+
+// GetMany is an alias for GetMulti.
+func (c *Cache[K, V]) GetMany(keys []K) ([]V, []bool) {
+	return c.GetMulti(keys)
+}
+
+// MGet is an alias for GetMulti.
+func (c *Cache[K, V]) MGet(keys []K) ([]V, []bool) {
+	return c.GetMulti(keys)
+}
+
+func (c *Cache[K, V]) getMulti(keys []K, collectMisses bool) ([]V, []bool, []K) {
+	values := make([]V, len(keys))
+	found := make([]bool, len(keys))
+	if len(keys) == 0 {
+		return values, found, nil
+	}
+	if c == nil || c.isClosed.Load() {
+		if !collectMisses {
+			return values, found, nil
+		}
+		return values, found, append([]K(nil), keys...)
+	}
+
+	var misses []K
+	if collectMisses {
+		misses = make([]K, 0, len(keys))
+	}
+	scratch := c.batchScratchPool.Get().(*batchScratch)
+	if cap(scratch.hashes) < len(keys) {
+		scratch.hashes = make([]uint64, len(keys))
+		scratch.conflicts = make([]uint64, len(keys))
+	}
+	hashes := scratch.hashes[:len(keys)]
+	conflicts := scratch.conflicts[:len(keys)]
+	var hitBuckets, missBuckets [25]uint64
+	metrics := c.Metrics
+
+	const sampleChunk = 64
+	for start := 0; start < len(keys); start += sampleChunk {
+		end := start + sampleChunk
+		if end > len(keys) {
+			end = len(keys)
+		}
+
+		// Sample this chunk before looking it up, matching Get's ordering:
+		// the access reaches admission before any backfill Set triggered by a
+		// miss can be applied.
+		for i := start; i < end; i++ {
+			hashes[i], conflicts[i] = c.keyToHash(keys[i])
+		}
+		c.batchBuf.PushMany(hashes[start:end])
+
+		for i := start; i < end; i++ {
+			keyHash := hashes[i]
+			value, ok := c.storedItems.Get(keyHash, conflicts[i])
+			if ok {
+				values[i] = value
+				found[i] = true
+				if metrics != nil {
+					hitBuckets[keyHash%25]++
+				}
+				continue
+			}
+			if metrics != nil {
+				missBuckets[keyHash%25]++
+			}
+			if collectMisses {
+				misses = append(misses, keys[i])
+			}
+		}
+	}
+
+	if metrics != nil {
+		// Preserve the exact (hash % 25) bucket layout used by Get while
+		// avoiding one atomic per key.
+		for bucket, count := range hitBuckets {
+			if count != 0 {
+				metrics.add(hit, uint64(bucket), count)
+			}
+		}
+		for bucket, count := range missBuckets {
+			if count != 0 {
+				metrics.add(miss, uint64(bucket), count)
+			}
+		}
+	}
+	if len(keys) <= maxPooledBatchKeys {
+		scratch.hashes = hashes
+		scratch.conflicts = conflicts
+		c.batchScratchPool.Put(scratch)
+	}
+
+	return values, found, misses
 }
 
 // Set attempts to add the key-value item to the cache. If it returns false,

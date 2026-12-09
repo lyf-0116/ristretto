@@ -7,6 +7,13 @@ adhere to [Semantic Versioning](http://semver.org/spec/v2.0.0.html) starting v1.
 
 ## [Unreleased]
 
+### Added
+
+- Add batch reads with `Cache.GetMulti`, returning values and hit flags aligned with the input keys.
+  Batch reads account hits and misses per key, treat expired entries as misses without deleting them
+  under the shard read lock, and keep batch sampling out of the single-get buffer so health-check and
+  backfill traffic is not crowded out.
+
 ## [v2.4.2] - 2026-07-07
 
 ### Fixed

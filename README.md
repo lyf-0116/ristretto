@@ -93,6 +93,18 @@ func main() {
 }
 ```
 
+Batch reads return results aligned with the input keys, so callers do not have to
+reconstruct which keys were missed:
+
+```go
+values, found := cache.GetMulti([]string{"key1", "key2", "key3"})
+for i, ok := range found {
+  if !ok {
+    // values[i] is the zero value for V; key i was not cached or had expired.
+  }
+}
+```
+
 ## Benchmarks
 
 The benchmarks can be found in

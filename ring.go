@@ -36,12 +36,41 @@ func (s *ringStripe) Push(item uint64) {
 	s.data = append(s.data, item)
 	// Decide if the ring buffer should be drained.
 	if len(s.data) >= s.capa {
-		// Send elements to consumer and create a new ring stripe.
-		if s.cons.Push(s.data) {
-			s.data = make([]uint64, 0, s.capa)
-		} else {
-			s.data = s.data[:0]
+		s.drain()
+	}
+}
+
+func (s *ringStripe) drain() {
+	// Send elements to consumer and create a new ring stripe.
+	if s.cons.Push(s.data) {
+		s.data = make([]uint64, 0, s.capa)
+	} else {
+		s.data = s.data[:0]
+	}
+}
+
+// PushMany appends a batch of items and drains in chunks. The final partial
+// chunk is drained too, because a batch is a complete sampling event.
+func (s *ringStripe) PushMany(items []uint64) {
+	for len(items) > 0 {
+		if len(s.data) >= s.capa {
+			s.drain()
 		}
+
+		room := s.capa - len(s.data)
+		count := len(items)
+		if count > room {
+			count = room
+		}
+		s.data = append(s.data, items[:count]...)
+		items = items[count:]
+
+		if len(s.data) >= s.capa {
+			s.drain()
+		}
+	}
+	if len(s.data) > 0 {
+		s.drain()
 	}
 }
 
@@ -76,5 +105,15 @@ func (b *ringBuffer) Push(item uint64) {
 	// Reuse or create a new stripe.
 	stripe := b.pool.Get().(*ringStripe)
 	stripe.Push(item)
+	b.pool.Put(stripe)
+}
+
+// PushMany adds a batch of elements to one of the internal stripes.
+func (b *ringBuffer) PushMany(items []uint64) {
+	if len(items) == 0 {
+		return
+	}
+	stripe := b.pool.Get().(*ringStripe)
+	stripe.PushMany(items)
 	b.pool.Put(stripe)
 }

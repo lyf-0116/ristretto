@@ -28,6 +28,7 @@ type defaultPolicy[V any] struct {
 	admit    *tinyLFU
 	evict    *sampledLFU
 	itemsCh  chan []uint64
+	batchCh  chan []uint64
 	stop     chan struct{}
 	done     chan struct{}
 	isClosed bool
@@ -39,6 +40,7 @@ func newDefaultPolicy[V any](numCounters, maxCost int64) *defaultPolicy[V] {
 		admit:   newTinyLFU(numCounters),
 		evict:   newSampledLFU(maxCost),
 		itemsCh: make(chan []uint64, 3),
+		batchCh: make(chan []uint64, 16),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -58,16 +60,35 @@ type policyPair struct {
 
 func (p *defaultPolicy[V]) processItems() {
 	for {
+		// Always consume single-get samples before batch samples. A batch can
+		// be large and continuous; without priority, its chunks would keep
+		// taking the policy lock and the single-get queue would fill and drop.
 		select {
 		case items := <-p.itemsCh:
-			p.Lock()
-			p.admit.Push(items)
-			p.Unlock()
+			p.pushAdmit(items)
+			continue
+		default:
+		}
+
+		select {
+		case items := <-p.itemsCh:
+			p.pushAdmit(items)
+		case items := <-p.batchCh:
+			p.pushAdmit(items)
+			// Batch sampling is best-effort, but count the keys that actually
+			// made it into the sketch so gets-kept still reflects processing.
+			p.metrics.add(keepGets, items[0], uint64(len(items)))
 		case <-p.stop:
 			p.done <- struct{}{}
 			return
 		}
 	}
+}
+
+func (p *defaultPolicy[V]) pushAdmit(items []uint64) {
+	p.Lock()
+	p.admit.Push(items)
+	p.Unlock()
 }
 
 func (p *defaultPolicy[V]) Push(keys []uint64) bool {
@@ -85,6 +106,21 @@ func (p *defaultPolicy[V]) Push(keys []uint64) bool {
 		return true
 	default:
 		p.metrics.add(dropGets, keys[0], uint64(len(keys)))
+		return false
+	}
+}
+
+// PushBatch queues bulk-read accesses on their own lossy channel. The batch
+// lane is intentionally lower priority than itemsCh and never touches the
+// single-get ring buffer.
+func (p *defaultPolicy[V]) PushBatch(keys []uint64) bool {
+	if p.isClosed || len(keys) == 0 {
+		return false
+	}
+	select {
+	case p.batchCh <- keys:
+		return true
+	default:
 		return false
 	}
 }
@@ -222,6 +258,7 @@ func (p *defaultPolicy[V]) Close() {
 	close(p.stop)
 	close(p.done)
 	close(p.itemsCh)
+	close(p.batchCh)
 	p.isClosed = true
 }
 
